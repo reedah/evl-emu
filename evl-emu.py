@@ -17,6 +17,8 @@ import inspect
 import random
 import socket
 import argparse
+import threading
+import http.server
 from pathlib import Path
 
 REQUIREMENTS = ['pyserial']
@@ -28,6 +30,7 @@ SERIAL_PORT = '/dev/it100'
 SERIAL_BAUD = 9600
 NETWORK_HOST = '0.0.0.0'
 NETWORK_PORT = 4025
+HTTP_PORT = 80
 
 # Zone state definitions
 ZONE_OPEN = 0
@@ -687,6 +690,69 @@ def dsc_send(msg):
 	return msg
 
 
+# --------------------------------------------------------------------------------
+#	HTTP Server (for envisalink_new compatibility)
+# --------------------------------------------------------------------------------
+
+"""
+envisalink_new performs an HTTP discovery step before opening the TCP connection.
+It GET-requests /3 (firmware/MAC info) and /2 (EVL version + panel type).
+evl-emu serves minimal responses so those requests succeed rather than throwing
+a connection-refused exception (which causes a "cannot_connect" error).
+
+/3  -> 200 with Firmware Version and MAC placeholders
+/2  -> 200 with an HTML page that identifies this as an Envisalink 4 / DSC panel
+       (the strings are scraped by discover_device_details())
+
+Any other path returns 404, which envisalink_new also tolerates.
+"""
+
+_HTTP_PAGE_3 = """\
+<html><body>
+Firmware Version: evl-emu MAC: 000000000000
+</body></html>
+"""
+
+_HTTP_PAGE_2 = """\
+<html>
+<head><TITLE>Envisalink 4</TITLE></head>
+<body>
+<p>Security Subsystem - DSC</p>
+</body>
+</html>
+"""
+
+class _EVLHTTPHandler(http.server.BaseHTTPRequestHandler):
+	def do_GET(self):
+		if self.path == '/3':
+			body = _HTTP_PAGE_3.encode()
+		elif self.path == '/2':
+			body = _HTTP_PAGE_2.encode()
+		else:
+			self.send_response(404)
+			self.end_headers()
+			return
+		self.send_response(200)
+		self.send_header('Content-Type', 'text/html')
+		self.send_header('Content-Length', str(len(body)))
+		self.end_headers()
+		self.wfile.write(body)
+
+	def log_message(self, fmt, *args):
+		logger.debug("HTTP %s", fmt % args)
+
+
+def httpServe(host, port):
+	logger.info("Starting {} ({})".format(inspect.stack()[0][3], os.getpid()))
+	try:
+		server = http.server.HTTPServer((host, port), _EVLHTTPHandler)
+		logger.warning("HTTP discovery server listening on {}:{}".format(host, port))
+		server.serve_forever()
+	except OSError as e:
+		logger.error("HTTP server error on port {}: {}".format(port, e))
+	logger.info("Exiting {}".format(inspect.stack()[0][3]))
+
+
 # Signal handler
 def signal_handler(signal, frame):
 	logger.info("Signal handler called with signal {}".format(signal))
@@ -714,6 +780,8 @@ if __name__ == "__main__":
 	parser.add_argument('--info', action='store_true', help="Enable info messages")
 	parser.add_argument('--hex', action='store_true', help="Add hex codes to debug messages")
 	parser.add_argument('--console', action='store_true', help="enable logging to console")
+	parser.add_argument('--http-port', type=int, default=HTTP_PORT,
+		help="Port for the HTTP discovery server (default: {}, 0 to disable)".format(HTTP_PORT))
 	
 	args = parser.parse_args()
 
@@ -749,6 +817,11 @@ if __name__ == "__main__":
 		# Open serial port
 		ser = None
 		ser = serial.Serial(SERIAL_PORT, SERIAL_BAUD, timeout=None)
+
+		# Start HTTP discovery server (for envisalink_new compatibility)
+		if args.http_port != 0:
+			t_http = threading.Thread(target=httpServe, args=(NETWORK_HOST, args.http_port), daemon=True)
+			t_http.start()
 
 		# Create socket
 		sock = socket.socket()
